@@ -1,10 +1,15 @@
 /.wsl-venv/
+/.backend-venv/
 /__pycache__/
 *.pyc
+/build/
+/dist/
+*.spec
 
 /data/key_cache.db
 /runtime/
 
+/vendor/essentia-prebuilt/
 /vendor/chrome-win/
 
 /tools/

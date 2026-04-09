@@ -1,0 +1,3 @@
+# The native Essentia backend is built with MSYS2/MinGW packages, not pip wheels.
+# Keep this file as a marker so the build docs can point to one place.
+# Required system packages are documented in README.md.

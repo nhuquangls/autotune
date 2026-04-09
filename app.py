@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import socket
 import sqlite3
 import subprocess
@@ -9,6 +8,7 @@ import sys
 import threading
 import time
 import unicodedata
+import ctypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,11 +20,15 @@ from urllib.request import urlopen
 import tkinter as tk
 import yt_dlp
 
+from reaper_bridge import read_last_state, sync_target_key
 
-PROJECT_ROOT = Path(__file__).resolve().parent
+
+if getattr(sys, "frozen", False):
+    PROJECT_ROOT = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+else:
+    PROJECT_ROOT = Path(__file__).resolve().parent
 CHROMIUM_EXE = PROJECT_ROOT / "vendor" / "chrome-win" / "chrome.exe"
 ESSENTIA_NATIVE_EXE = PROJECT_ROOT / "vendor" / "essentia" / "essentia_detector.exe"
-ESSENTIA_PREBUILT_EXTRACTOR_EXE = PROJECT_ROOT / "vendor" / "essentia-prebuilt" / "streaming_extractor_music.exe"
 CHROMIUM_PROFILE_DIR = PROJECT_ROOT / "runtime" / "chromium-profile"
 DATA_DIR = PROJECT_ROOT / "data"
 TEMP_DIR = PROJECT_ROOT / "runtime" / "audio-cache"
@@ -34,8 +38,7 @@ DEFAULT_URL = "https://www.youtube.com/"
 KEY_PLACEHOLDER = "###"
 MAX_DURATION_SECONDS = 600
 POLL_INTERVAL_MS = 2000
-ESSENTIA_HELPER_SCRIPT = PROJECT_ROOT / "essentia_key_detect.py"
-ESSENTIA_SAMPLE_RATE = 22050
+BRIDGE_DISCOVERY_SECONDS = 4.0
 
 
 @dataclass(slots=True)
@@ -61,10 +64,20 @@ class VideoTab:
 class KeyState:
     key_name: str
     scale_name: str
+    display_key_name: str | None = None
+    display_scale_name: str | None = None
+
+    def __post_init__(self) -> None:
+        self.key_name = canonicalize_key_name(self.key_name)
+        self.scale_name = canonicalize_scale_name(self.scale_name)
+        if self.display_key_name is None:
+            self.display_key_name = format_key_name_for_display(self.key_name, self.scale_name)
+        if self.display_scale_name is None:
+            self.display_scale_name = format_scale_name_for_display(self.scale_name)
 
     @property
     def label(self) -> str:
-        return f"{self.key_name} {self.scale_name}"
+        return f"{self.display_key_name} {self.display_scale_name}"
 
 
 def build_watch_url(video_id: str) -> str:
@@ -73,6 +86,73 @@ def build_watch_url(video_id: str) -> str:
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def hide_console_window() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        console_window = ctypes.windll.kernel32.GetConsoleWindow()
+        if console_window:
+            ctypes.windll.user32.ShowWindow(console_window, 0)
+    except Exception:
+        pass
+
+
+def is_recent_bridge_timestamp(updated_at: datetime | None) -> bool:
+    if updated_at is None:
+        return False
+    return (datetime.now(timezone.utc) - updated_at).total_seconds() <= BRIDGE_DISCOVERY_SECONDS
+
+
+def canonicalize_key_name(key_name: str) -> str:
+    cleaned = key_name.strip().upper().replace(" ", "")
+    aliases = {
+        "DB": "C#",
+        "EB": "D#",
+        "FB": "E",
+        "E#": "F",
+        "GB": "F#",
+        "AB": "G#",
+        "BB": "A#",
+        "CB": "B",
+        "B#": "C",
+    }
+    return aliases.get(cleaned, cleaned)
+
+
+def canonicalize_scale_name(scale_name: str) -> str:
+    cleaned = " ".join(scale_name.strip().lower().split())
+    aliases = {
+        "maj": "major",
+        "min": "minor",
+    }
+    normalized = aliases.get(cleaned, cleaned)
+    return normalized.capitalize()
+
+
+def format_key_name_for_display(key_name: str, scale_name: str) -> str:
+    canonical = canonicalize_key_name(key_name)
+    scale = canonicalize_scale_name(scale_name)
+    major_display_names = {
+        "C#": "Db",
+        "D#": "Eb",
+        "G#": "Ab",
+        "A#": "Bb",
+    }
+    minor_display_names = {
+        "D#": "Eb",
+        "A#": "Bb",
+    }
+    if scale == "Major":
+        return major_display_names.get(canonical, canonical)
+    if scale == "Minor":
+        return minor_display_names.get(canonical, canonical)
+    return canonical
+
+
+def format_scale_name_for_display(scale_name: str) -> str:
+    return canonicalize_scale_name(scale_name)
 
 
 def normalize_song_signature(title: str) -> str:
@@ -345,20 +425,6 @@ def download_audio_for_detection(video_url: str, video_id: str) -> Path:
     return source_audio
 
 
-def convert_windows_path_to_wsl(path: Path) -> str:
-    completed = subprocess.run(
-        ["wsl.exe", "-e", "wslpath", "-a", str(path.resolve())],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return completed.stdout.strip()
-
-
-def get_wsl_python_command() -> list[str]:
-    return [f"{convert_windows_path_to_wsl(PROJECT_ROOT)}/.wsl-venv/bin/python"]
-
-
 def parse_key_detection_payload(raw_output: str, source_label: str) -> tuple[str, str, float]:
     try:
         payload = json.loads(raw_output)
@@ -399,129 +465,40 @@ def detect_key_with_native_exe(audio_path: Path) -> tuple[str, str, float]:
     return parse_key_detection_payload(completed.stdout, "Essentia native detector")
 
 
-def detect_key_with_prebuilt_extractor(audio_path: Path) -> tuple[str, str, float]:
-    if not ESSENTIA_PREBUILT_EXTRACTOR_EXE.exists():
-        raise FileNotFoundError(
-            f"Prebuilt Essentia extractor was not found at {ESSENTIA_PREBUILT_EXTRACTOR_EXE}."
-        )
-
-    output_path = audio_path.with_suffix(f"{audio_path.suffix}.extractor.json")
-    output_path.unlink(missing_ok=True)
-
-    try:
-        completed = subprocess.run(
-            [str(ESSENTIA_PREBUILT_EXTRACTOR_EXE), str(audio_path), str(output_path)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except FileNotFoundError as exc:
-        raise RuntimeError(
-            f"Prebuilt Essentia extractor could not be started: {ESSENTIA_PREBUILT_EXTRACTOR_EXE}"
-        ) from exc
-    except subprocess.CalledProcessError as exc:
-        stderr = (exc.stderr or "").strip()
-        stdout = (exc.stdout or "").strip()
-        details = stderr or stdout or f"prebuilt extractor exited with code {exc.returncode}."
-        raise RuntimeError(f"Essentia prebuilt extraction failed: {details}") from exc
-
-    try:
-        payload = json.loads(output_path.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise RuntimeError(
-            f"Prebuilt extractor completed but did not create {output_path.name}."
-        ) from exc
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(
-            f"Prebuilt extractor output file contained invalid JSON: {output_path}"
-        ) from exc
-    finally:
-        output_path.unlink(missing_ok=True)
-
-    tonal = payload.get("tonal", {})
-    try:
-        key_name = str(tonal["key_key"])
-        scale_name = str(tonal["key_scale"]).lower()
-        confidence = float(tonal["key_strength"])
-    except (KeyError, TypeError, ValueError) as exc:
-        details = (completed.stderr or "").strip() or (completed.stdout or "").strip()
-        raise RuntimeError(
-            f"Prebuilt extractor did not return tonal key fields. {details}".strip()
-        ) from exc
-
-    return key_name, scale_name, max(0.0, min(1.0, confidence))
-
-
-def detect_key_with_wsl(audio_path: Path) -> tuple[str, str, float]:
-    if not ESSENTIA_HELPER_SCRIPT.exists():
-        raise FileNotFoundError(
-            f"Essentia helper script was not found at {ESSENTIA_HELPER_SCRIPT}."
-        )
-
-    helper_path = convert_windows_path_to_wsl(ESSENTIA_HELPER_SCRIPT)
-    audio_wsl_path = convert_windows_path_to_wsl(audio_path)
-    environment = os.environ.copy()
-    environment.setdefault("PYTHONUNBUFFERED", "1")
-
-    try:
-        completed = subprocess.run(
-            [
-                "wsl.exe",
-                "-e",
-                *get_wsl_python_command(),
-                helper_path,
-                audio_wsl_path,
-                str(ESSENTIA_SAMPLE_RATE),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            env=environment,
-        )
-    except FileNotFoundError as exc:
-        raise RuntimeError("WSL was not found on this machine.") from exc
-    except subprocess.CalledProcessError as exc:
-        stderr = (exc.stderr or "").strip()
-        stdout = (exc.stdout or "").strip()
-        details = stderr or stdout or f"WSL exited with code {exc.returncode}."
-        raise RuntimeError(f"Essentia detection in WSL failed: {details}") from exc
-
-    return parse_key_detection_payload(completed.stdout, "Essentia WSL helper")
-
-
 def get_detection_backend_label() -> str:
     if ESSENTIA_NATIVE_EXE.exists():
         return "native detector"
-    if ESSENTIA_PREBUILT_EXTRACTOR_EXE.exists():
-        return "prebuilt extractor"
-    return "WSL detector"
+    return "missing detector"
 
 
 def detect_key_from_audio(audio_path: Path) -> tuple[str, str, float]:
     if ESSENTIA_NATIVE_EXE.exists():
         return detect_key_with_native_exe(audio_path)
-    if ESSENTIA_PREBUILT_EXTRACTOR_EXE.exists():
-        return detect_key_with_prebuilt_extractor(audio_path)
-    return detect_key_with_wsl(audio_path)
+    raise FileNotFoundError(
+        "No native Windows detector was found. "
+        f"Expected {ESSENTIA_NATIVE_EXE}."
+    )
 
 
 class AutotuneApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("Autotune Helper")
-        self.geometry("760x360")
-        self.minsize(760, 360)
+        self.geometry("760x300")
+        self.minsize(720, 280)
         self.resizable(True, True)
+        self.attributes("-topmost", True)
 
         init_db()
 
         self.url_var = tk.StringVar(value=DEFAULT_URL)
         self.browser_state_var = tk.StringVar(value="Closed")
+        self.bridge_state_var = tk.StringVar(value="Offline")
         self.video_title_var = tk.StringVar(value="No YouTube video")
         self.key_var = tk.StringVar(value=KEY_PLACEHOLDER)
         self.applied_key_var = tk.StringVar(value=KEY_PLACEHOLDER)
         self.progress_var = tk.StringVar(value="Idle")
-        self.status_var = tk.StringVar(value="Open Chromium to start tracking the current YouTube tab.")
+        self.status_var = tk.StringVar(value="Open the browser to start tracking the current YouTube tab.")
 
         self.browser_process: subprocess.Popen[str] | None = None
         self.remote_debugging_port: int | None = None
@@ -537,6 +514,9 @@ class AutotuneApp(tk.Tk):
         self.progress_metadata_seconds: float | None = None
         self.progress_download_seconds: float | None = None
         self.progress_detect_seconds: float | None = None
+        self.reaper_sync_serial = 0
+        self.bridge_seen_online = False
+        self.bridge_last_state: str = "offline"
 
         self._build_ui()
         self._schedule_status_refresh()
@@ -545,28 +525,27 @@ class AutotuneApp(tk.Tk):
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
 
-        wrapper = tk.Frame(self, padx=24, pady=24)
+        wrapper = tk.Frame(self, padx=14, pady=14)
         wrapper.grid(row=0, column=0, sticky="nsew")
-        wrapper.columnconfigure(1, weight=1)
+        wrapper.columnconfigure(0, weight=1)
+        wrapper.rowconfigure(2, weight=1)
 
-        header = tk.Label(wrapper, text="Autotune Helper", font=("Segoe UI", 13, "bold"))
-        header.grid(row=0, column=0, columnspan=2, sticky="w")
+        top_row = tk.Frame(wrapper)
+        top_row.grid(row=0, column=0, sticky="ew")
+        top_row.columnconfigure(0, weight=1)
 
-        url_label = tk.Label(wrapper, text="Start URL", font=("Segoe UI", 10, "bold"))
-        url_label.grid(row=1, column=0, sticky="w", pady=(14, 6))
+        url_entry = tk.Entry(top_row, textvariable=self.url_var, font=("Segoe UI", 10))
+        url_entry.grid(row=0, column=0, sticky="ew")
 
-        url_entry = tk.Entry(wrapper, textvariable=self.url_var, font=("Segoe UI", 10))
-        url_entry.grid(row=2, column=0, columnspan=2, sticky="ew")
-
-        controls = tk.Frame(wrapper)
-        controls.grid(row=3, column=0, columnspan=2, sticky="w", pady=(12, 18))
+        controls = tk.Frame(top_row)
+        controls.grid(row=0, column=1, sticky="e", padx=(10, 0))
 
         launch_button = tk.Button(
             controls,
-            text="Open Chromium",
+            text="Open Browser",
             font=("Segoe UI", 10, "bold"),
-            padx=16,
-            pady=8,
+            padx=12,
+            pady=6,
             command=self._on_launch_clicked,
         )
         launch_button.pack(side="left")
@@ -575,21 +554,28 @@ class AutotuneApp(tk.Tk):
             controls,
             text="Refresh",
             font=("Segoe UI", 10),
-            padx=12,
-            pady=8,
+            padx=10,
+            pady=6,
             command=self._refresh_browser_details,
         )
         refresh_button.pack(side="left", padx=(10, 0))
 
-        info_frame = tk.Frame(wrapper)
-        info_frame.grid(row=4, column=0, columnspan=2, sticky="nsew")
-        info_frame.columnconfigure(1, weight=1)
+        summary_frame = tk.Frame(wrapper, bd=1, relief="solid", padx=10, pady=8)
+        summary_frame.grid(row=1, column=0, sticky="ew", pady=(10, 10))
+        for column_index in range(4):
+            summary_frame.columnconfigure(column_index, weight=1 if column_index in {1, 3} else 0)
 
-        self._build_info_row(info_frame, 0, "Browser", self.browser_state_var)
-        self._build_info_row(info_frame, 1, "Video title", self.video_title_var)
-        self._build_info_row(info_frame, 2, "Detected key", self.key_var)
-        self._build_info_row(info_frame, 3, "Applied key", self.applied_key_var)
-        self._build_info_row(info_frame, 4, "Progress", self.progress_var)
+        self._build_info_cell(summary_frame, 0, 0, "Browser", self.browser_state_var, wraplength=140)
+        self._build_info_cell(summary_frame, 0, 2, "Bridge", self.bridge_state_var, wraplength=260)
+        self._build_info_cell(summary_frame, 1, 0, "Detected", self.key_var, wraplength=140)
+        self._build_info_cell(summary_frame, 1, 2, "Applied", self.applied_key_var, wraplength=260)
+
+        details_frame = tk.Frame(wrapper, bd=1, relief="solid", padx=10, pady=8)
+        details_frame.grid(row=2, column=0, sticky="nsew")
+        details_frame.columnconfigure(1, weight=1)
+
+        self._build_info_row(details_frame, 0, "Video", self.video_title_var, wraplength=620)
+        self._build_info_row(details_frame, 1, "Progress", self.progress_var, wraplength=620)
 
         status = tk.Label(
             wrapper,
@@ -597,9 +583,9 @@ class AutotuneApp(tk.Tk):
             font=("Segoe UI", 9),
             justify="left",
             anchor="w",
-            wraplength=680,
+            wraplength=700,
         )
-        status.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(16, 0))
+        status.grid(row=3, column=0, sticky="ew", pady=(10, 0))
 
     def _build_info_row(
         self,
@@ -607,6 +593,7 @@ class AutotuneApp(tk.Tk):
         row_index: int,
         label: str,
         variable: tk.StringVar,
+        wraplength: int = 560,
     ) -> None:
         label_widget = tk.Label(
             parent,
@@ -622,9 +609,37 @@ class AutotuneApp(tk.Tk):
             font=("Segoe UI", 10),
             anchor="w",
             justify="left",
-            wraplength=560,
+            wraplength=wraplength,
         )
         value_widget.grid(row=row_index, column=1, sticky="ew", pady=4)
+
+    def _build_info_cell(
+        self,
+        parent: tk.Widget,
+        row_index: int,
+        column_index: int,
+        label: str,
+        variable: tk.StringVar,
+        *,
+        wraplength: int,
+    ) -> None:
+        label_widget = tk.Label(
+            parent,
+            text=f"{label}:",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        )
+        label_widget.grid(row=row_index, column=column_index, sticky="w", padx=(0, 8), pady=3)
+
+        value_widget = tk.Label(
+            parent,
+            textvariable=variable,
+            font=("Segoe UI", 10),
+            anchor="w",
+            justify="left",
+            wraplength=wraplength,
+        )
+        value_widget.grid(row=row_index, column=column_index + 1, sticky="ew", pady=3)
 
     def _on_launch_clicked(self) -> None:
         url = self.url_var.get().strip() or DEFAULT_URL
@@ -639,16 +654,34 @@ class AutotuneApp(tk.Tk):
             )
         except Exception as exc:  # noqa: BLE001
             self.status_var.set(f"Launch failed: {exc}")
-            messagebox.showerror("Failed to open Chromium", str(exc))
+            messagebox.showerror("Failed to open browser", str(exc))
             return
 
-        self.status_var.set("Chromium opened. Waiting for a YouTube video tab.")
+        self.status_var.set("Browser opened. Waiting for a YouTube video tab.")
         self._refresh_browser_details()
 
     def _schedule_status_refresh(self) -> None:
         self._refresh_browser_details()
         self._refresh_progress_display()
+        self._refresh_bridge_status()
         self.after(POLL_INTERVAL_MS, self._schedule_status_refresh)
+
+    def _refresh_bridge_status(self) -> None:
+        state = read_last_state()
+        if state is not None and state.bridge_running and is_recent_bridge_timestamp(state.updated_at):
+            self.bridge_seen_online = True
+            self.bridge_last_state = "online"
+            details = ["Online"]
+            if state.track_name:
+                details.append(state.track_name)
+            if state.fx_name:
+                details.append(state.fx_name.replace("VST3: ", ""))
+            self.bridge_state_var.set(" | ".join(details))
+            return
+
+        if self.bridge_seen_online:
+            self.bridge_last_state = "offline"
+        self.bridge_state_var.set("Offline")
 
     def _refresh_browser_details(self) -> None:
         browser_open = self._is_browser_open()
@@ -662,7 +695,7 @@ class AutotuneApp(tk.Tk):
             self.applied_key_var.set(
                 self.current_applied_key.label if self.current_applied_key else KEY_PLACEHOLDER
             )
-            self.status_var.set("Open Chromium to start tracking the current YouTube tab.")
+            self.status_var.set("Open the browser to start tracking the current YouTube tab.")
             return
 
         try:
@@ -679,7 +712,7 @@ class AutotuneApp(tk.Tk):
             self.video_title_var.set("No YouTube video")
             self.key_var.set(KEY_PLACEHOLDER)
             self.progress_var.set("Idle")
-            self.status_var.set("Chromium is open. Open a YouTube watch page to detect key.")
+            self.status_var.set("Browser is open. Open a YouTube watch page to detect key.")
             return
 
         self.video_title_var.set(current_video.title)
@@ -908,11 +941,69 @@ class AutotuneApp(tk.Tk):
             )
             return
 
-        self.current_applied_key = target_key
-        self.applied_key_var.set(target_key.label)
+        self.reaper_sync_serial += 1
+        sync_serial = self.reaper_sync_serial
+        self.applied_key_var.set("Syncing with Reaper...")
         self.status_var.set(
-            f"Applied new key {target_key.label} from {source}."
+            f"Detected {target_key.label} from {source}. Syncing Auto-Tune in Reaper..."
         )
+        worker = threading.Thread(
+            target=self._sync_key_to_reaper,
+            args=(sync_serial, target_key, source),
+            daemon=True,
+        )
+        worker.start()
+
+    def _sync_key_to_reaper(self, sync_serial: int, target_key: KeyState, source: str) -> None:
+        result = sync_target_key(
+            target_key.key_name,
+            target_key.scale_name,
+            source=source,
+        )
+        self.after(
+            0,
+            lambda: self._apply_reaper_sync_result(sync_serial, target_key, source, result),
+        )
+
+    def _apply_reaper_sync_result(self, sync_serial: int, target_key: KeyState, source: str, result) -> None:
+        if sync_serial != self.reaper_sync_serial:
+            return
+
+        if result.status != "offline":
+            self.bridge_seen_online = True
+            self.bridge_last_state = "online"
+        else:
+            self.bridge_last_state = "offline"
+        self._refresh_bridge_status()
+
+        live_key = None
+        if result.current_key is not None:
+            live_key = KeyState(result.current_key.key_name, result.current_key.scale_name)
+            self.current_applied_key = live_key
+            self.applied_key_var.set(live_key.label)
+            if live_key == target_key:
+                self.key_var.set(live_key.label)
+        elif self.current_applied_key is not None:
+            self.applied_key_var.set(self.current_applied_key.label)
+        else:
+            self.applied_key_var.set(KEY_PLACEHOLDER)
+
+        if result.status == "applied" and live_key is not None:
+            self.status_var.set(
+                f"Applied {live_key.label} to Auto-Tune in Reaper from {source}."
+            )
+            return
+
+        if result.status == "unchanged" and live_key is not None:
+            self.status_var.set(
+                f"Auto-Tune in Reaper was already set to {live_key.label}; no change needed from {source}."
+            )
+            return
+
+        details = result.message
+        if live_key is not None and live_key != target_key:
+            details = f"{details} Reaper currently reports {live_key.label}."
+        self.status_var.set(f"Reaper sync did not complete for {target_key.label}: {details}")
 
     def _is_browser_open(self) -> bool:
         if self.browser_process is not None and self.browser_process.poll() is not None:
@@ -934,6 +1025,7 @@ class AutotuneApp(tk.Tk):
 
 if __name__ == "__main__":
     try:
+        hide_console_window()
         app = AutotuneApp()
         app.mainloop()
     except KeyboardInterrupt:
