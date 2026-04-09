@@ -1,0 +1,21 @@
+AUTO-KEY DUMP START
+PROJECT=C:\Users\Admin\Desktop\hat live.rpp
+TRACK=TRACK_1:Track 1
+FX_INDEX=2
+FX_NAME=VST3: Auto-Key (Antares)
+FX_ENABLED=true
+FX_OPEN=true
+PARAM_COUNT=4
+CONFIG[fx_type]=true|VST3
+CONFIG[fx_name]=true|VST3: Auto-Key (Antares)
+CONFIG[vst3_classid]=false|
+CONFIG[vst_chunk_programname]=false|
+CONFIG[preset_name]=false|
+CONFIG[instance_name]=false|
+CONFIG[original_name]=true|VST3: Auto-Key (Antares)
+PARAM[0]=name:Bypass|ident:0:1652125811|normalized:0.0000000000|formatted:Off
+PARAM[1]=name:Bypass|ident:1:bypass|normalized:0.0000000000|formatted:normal
+PARAM[2]=name:Wet|ident:2:wet|normalized:1.0000000000|formatted:100
+PARAM[3]=name:Delta|ident:3:delta|normalized:0.0000000000|formatted:normal
+---
+AUTO-KEY DUMP END
