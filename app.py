@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -15,15 +17,14 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
 
-import imageio_ffmpeg
-import librosa
-import numpy as np
 import tkinter as tk
 import yt_dlp
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 CHROMIUM_EXE = PROJECT_ROOT / "vendor" / "chrome-win" / "chrome.exe"
+ESSENTIA_NATIVE_EXE = PROJECT_ROOT / "vendor" / "essentia" / "essentia_detector.exe"
+ESSENTIA_PREBUILT_EXTRACTOR_EXE = PROJECT_ROOT / "vendor" / "essentia-prebuilt" / "streaming_extractor_music.exe"
 CHROMIUM_PROFILE_DIR = PROJECT_ROOT / "runtime" / "chromium-profile"
 DATA_DIR = PROJECT_ROOT / "data"
 TEMP_DIR = PROJECT_ROOT / "runtime" / "audio-cache"
@@ -32,22 +33,9 @@ DB_PATH = DATA_DIR / "key_cache.db"
 DEFAULT_URL = "https://www.youtube.com/"
 KEY_PLACEHOLDER = "###"
 MAX_DURATION_SECONDS = 600
-FFMPEG_EXE = Path(imageio_ffmpeg.get_ffmpeg_exe())
 POLL_INTERVAL_MS = 2000
-
-NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-MAJOR_PROFILE = np.array(
-    [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
-)
-MINOR_PROFILE = np.array(
-    [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
-)
-SEGMENT_WEIGHTS = (
-    ("full", 1.0),
-    ("last60", 1.25),
-    ("last30", 1.4),
-    ("last15", 1.5),
-)
+ESSENTIA_HELPER_SCRIPT = PROJECT_ROOT / "essentia_key_detect.py"
+ESSENTIA_SAMPLE_RATE = 22050
 
 
 @dataclass(slots=True)
@@ -308,6 +296,12 @@ def format_duration(seconds: int | float | None) -> str:
     return f"{minutes}:{remaining_seconds:02d}"
 
 
+def format_elapsed(seconds: float | None) -> str:
+    if seconds is None:
+        return "--"
+    return f"{seconds:.1f}s"
+
+
 def fetch_video_metadata(video_url: str) -> dict:
     options = {
         "quiet": True,
@@ -329,7 +323,7 @@ def download_audio_for_detection(video_url: str, video_id: str) -> Path:
     options = {
         "quiet": True,
         "no_warnings": True,
-        "format": "bestaudio/best",
+        "format": "bestaudio[ext=m4a]/bestaudio[acodec*=mp4a]/bestaudio/best",
         "outtmpl": output_template,
         "noplaylist": True,
         "noprogress": True,
@@ -342,95 +336,173 @@ def download_audio_for_detection(video_url: str, video_id: str) -> Path:
     downloaded_candidates = [
         path
         for path in TEMP_DIR.glob(f"{video_id}.*")
-        if path.is_file() and path.suffix.lower() != ".wav"
+        if path.is_file()
     ]
     if not downloaded_candidates:
         raise FileNotFoundError(f"No downloaded audio file was found for {video_id}.")
 
     source_audio = max(downloaded_candidates, key=lambda path: path.stat().st_mtime)
-    wav_path = TEMP_DIR / f"{video_id}.wav"
-    subprocess.run(
-        [
-            str(FFMPEG_EXE),
-            "-y",
-            "-i",
-            str(source_audio),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "22050",
-            str(wav_path),
-        ],
+    return source_audio
+
+
+def convert_windows_path_to_wsl(path: Path) -> str:
+    completed = subprocess.run(
+        ["wsl.exe", "-e", "wslpath", "-a", str(path.resolve())],
         check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
     )
-    for candidate in downloaded_candidates:
-        candidate.unlink(missing_ok=True)
+    return completed.stdout.strip()
 
-    if not wav_path.exists():
+
+def get_wsl_python_command() -> list[str]:
+    return [f"{convert_windows_path_to_wsl(PROJECT_ROOT)}/.wsl-venv/bin/python"]
+
+
+def parse_key_detection_payload(raw_output: str, source_label: str) -> tuple[str, str, float]:
+    try:
+        payload = json.loads(raw_output)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"{source_label} returned invalid JSON: {raw_output.strip()}"
+        ) from exc
+
+    key_name = str(payload["key"])
+    scale_name = str(payload["scale"]).lower()
+    confidence = float(payload["strength"])
+    return key_name, scale_name, max(0.0, min(1.0, confidence))
+
+
+def detect_key_with_native_exe(audio_path: Path) -> tuple[str, str, float]:
+    if not ESSENTIA_NATIVE_EXE.exists():
         raise FileNotFoundError(
-            f"Audio download succeeded but WAV conversion did not create {wav_path.name}."
+            f"Native Essentia detector was not found at {ESSENTIA_NATIVE_EXE}."
         )
-    return wav_path
+
+    try:
+        completed = subprocess.run(
+            [str(ESSENTIA_NATIVE_EXE), str(audio_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"Native Essentia detector could not be started: {ESSENTIA_NATIVE_EXE}"
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        stderr = (exc.stderr or "").strip()
+        stdout = (exc.stdout or "").strip()
+        details = stderr or stdout or f"native detector exited with code {exc.returncode}."
+        raise RuntimeError(f"Essentia native detection failed: {details}") from exc
+
+    return parse_key_detection_payload(completed.stdout, "Essentia native detector")
+
+
+def detect_key_with_prebuilt_extractor(audio_path: Path) -> tuple[str, str, float]:
+    if not ESSENTIA_PREBUILT_EXTRACTOR_EXE.exists():
+        raise FileNotFoundError(
+            f"Prebuilt Essentia extractor was not found at {ESSENTIA_PREBUILT_EXTRACTOR_EXE}."
+        )
+
+    output_path = audio_path.with_suffix(f"{audio_path.suffix}.extractor.json")
+    output_path.unlink(missing_ok=True)
+
+    try:
+        completed = subprocess.run(
+            [str(ESSENTIA_PREBUILT_EXTRACTOR_EXE), str(audio_path), str(output_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"Prebuilt Essentia extractor could not be started: {ESSENTIA_PREBUILT_EXTRACTOR_EXE}"
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        stderr = (exc.stderr or "").strip()
+        stdout = (exc.stdout or "").strip()
+        details = stderr or stdout or f"prebuilt extractor exited with code {exc.returncode}."
+        raise RuntimeError(f"Essentia prebuilt extraction failed: {details}") from exc
+
+    try:
+        payload = json.loads(output_path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"Prebuilt extractor completed but did not create {output_path.name}."
+        ) from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"Prebuilt extractor output file contained invalid JSON: {output_path}"
+        ) from exc
+    finally:
+        output_path.unlink(missing_ok=True)
+
+    tonal = payload.get("tonal", {})
+    try:
+        key_name = str(tonal["key_key"])
+        scale_name = str(tonal["key_scale"]).lower()
+        confidence = float(tonal["key_strength"])
+    except (KeyError, TypeError, ValueError) as exc:
+        details = (completed.stderr or "").strip() or (completed.stdout or "").strip()
+        raise RuntimeError(
+            f"Prebuilt extractor did not return tonal key fields. {details}".strip()
+        ) from exc
+
+    return key_name, scale_name, max(0.0, min(1.0, confidence))
+
+
+def detect_key_with_wsl(audio_path: Path) -> tuple[str, str, float]:
+    if not ESSENTIA_HELPER_SCRIPT.exists():
+        raise FileNotFoundError(
+            f"Essentia helper script was not found at {ESSENTIA_HELPER_SCRIPT}."
+        )
+
+    helper_path = convert_windows_path_to_wsl(ESSENTIA_HELPER_SCRIPT)
+    audio_wsl_path = convert_windows_path_to_wsl(audio_path)
+    environment = os.environ.copy()
+    environment.setdefault("PYTHONUNBUFFERED", "1")
+
+    try:
+        completed = subprocess.run(
+            [
+                "wsl.exe",
+                "-e",
+                *get_wsl_python_command(),
+                helper_path,
+                audio_wsl_path,
+                str(ESSENTIA_SAMPLE_RATE),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("WSL was not found on this machine.") from exc
+    except subprocess.CalledProcessError as exc:
+        stderr = (exc.stderr or "").strip()
+        stdout = (exc.stdout or "").strip()
+        details = stderr or stdout or f"WSL exited with code {exc.returncode}."
+        raise RuntimeError(f"Essentia detection in WSL failed: {details}") from exc
+
+    return parse_key_detection_payload(completed.stdout, "Essentia WSL helper")
+
+
+def get_detection_backend_label() -> str:
+    if ESSENTIA_NATIVE_EXE.exists():
+        return "native detector"
+    if ESSENTIA_PREBUILT_EXTRACTOR_EXE.exists():
+        return "prebuilt extractor"
+    return "WSL detector"
 
 
 def detect_key_from_audio(audio_path: Path) -> tuple[str, str, float]:
-    samples, sample_rate = librosa.load(audio_path, sr=22050, mono=True)
-    if samples.size == 0:
-        raise ValueError("Audio file was empty after loading.")
-
-    harmonic, _ = librosa.effects.hpss(samples)
-    weighted_scores: list[float] = []
-    score_labels: list[tuple[str, str]] = []
-    score_map: dict[tuple[str, str], float] = {}
-
-    for index, note in enumerate(NOTE_NAMES):
-        score_labels.append((note, "major"))
-        score_map[(note, "major")] = 0.0
-        score_labels.append((note, "minor"))
-        score_map[(note, "minor")] = 0.0
-
-    segment_map = {
-        "full": harmonic,
-        "last60": harmonic[-sample_rate * min(60, len(harmonic) // sample_rate or 1):],
-        "last30": harmonic[-sample_rate * min(30, len(harmonic) // sample_rate or 1):],
-        "last15": harmonic[-sample_rate * min(15, len(harmonic) // sample_rate or 1):],
-    }
-
-    for segment_name, weight in SEGMENT_WEIGHTS:
-        segment_samples = segment_map[segment_name]
-        if segment_samples.size == 0:
-            continue
-
-        chroma = librosa.feature.chroma_cqt(y=segment_samples, sr=sample_rate)
-        pitch_profile = chroma.mean(axis=1)
-        pitch_profile = pitch_profile / (np.linalg.norm(pitch_profile) + 1e-12)
-
-        for index, note in enumerate(NOTE_NAMES):
-            major_profile = np.roll(MAJOR_PROFILE, index)
-            major_score = float(
-                np.dot(pitch_profile, major_profile / np.linalg.norm(major_profile))
-            )
-            score_map[(note, "major")] += weight * major_score
-
-            minor_profile = np.roll(MINOR_PROFILE, index)
-            minor_score = float(
-                np.dot(pitch_profile, minor_profile / np.linalg.norm(minor_profile))
-            )
-            score_map[(note, "minor")] += weight * minor_score
-
-    ranked_scores = sorted(
-        ((score_map[label], label[0], label[1]) for label in score_labels),
-        key=lambda item: item[0],
-        reverse=True,
-    )
-    best_score, best_note, best_scale = ranked_scores[0]
-    second_score = ranked_scores[1][0] if len(ranked_scores) > 1 else 0.0
-    confidence = max(0.0, min(1.0, 0.5 + (best_score - second_score)))
-    return best_note, best_scale, confidence
+    if ESSENTIA_NATIVE_EXE.exists():
+        return detect_key_with_native_exe(audio_path)
+    if ESSENTIA_PREBUILT_EXTRACTOR_EXE.exists():
+        return detect_key_with_prebuilt_extractor(audio_path)
+    return detect_key_with_wsl(audio_path)
 
 
 class AutotuneApp(tk.Tk):
@@ -448,6 +520,7 @@ class AutotuneApp(tk.Tk):
         self.video_title_var = tk.StringVar(value="No YouTube video")
         self.key_var = tk.StringVar(value=KEY_PLACEHOLDER)
         self.applied_key_var = tk.StringVar(value=KEY_PLACEHOLDER)
+        self.progress_var = tk.StringVar(value="Idle")
         self.status_var = tk.StringVar(value="Open Chromium to start tracking the current YouTube tab.")
 
         self.browser_process: subprocess.Popen[str] | None = None
@@ -456,6 +529,14 @@ class AutotuneApp(tk.Tk):
         self.current_applied_key: KeyState | None = None
         self.processing_video_id: str | None = None
         self.processing_lock = threading.Lock()
+        self.progress_lock = threading.Lock()
+        self.progress_video_id: str | None = None
+        self.progress_started_at: float | None = None
+        self.progress_stage: str = "idle"
+        self.progress_stage_started_at: float | None = None
+        self.progress_metadata_seconds: float | None = None
+        self.progress_download_seconds: float | None = None
+        self.progress_detect_seconds: float | None = None
 
         self._build_ui()
         self._schedule_status_refresh()
@@ -508,6 +589,7 @@ class AutotuneApp(tk.Tk):
         self._build_info_row(info_frame, 1, "Video title", self.video_title_var)
         self._build_info_row(info_frame, 2, "Detected key", self.key_var)
         self._build_info_row(info_frame, 3, "Applied key", self.applied_key_var)
+        self._build_info_row(info_frame, 4, "Progress", self.progress_var)
 
         status = tk.Label(
             wrapper,
@@ -565,6 +647,7 @@ class AutotuneApp(tk.Tk):
 
     def _schedule_status_refresh(self) -> None:
         self._refresh_browser_details()
+        self._refresh_progress_display()
         self.after(POLL_INTERVAL_MS, self._schedule_status_refresh)
 
     def _refresh_browser_details(self) -> None:
@@ -575,6 +658,7 @@ class AutotuneApp(tk.Tk):
             self.current_video_id = None
             self.video_title_var.set("No YouTube video")
             self.key_var.set(KEY_PLACEHOLDER)
+            self.progress_var.set("Idle")
             self.applied_key_var.set(
                 self.current_applied_key.label if self.current_applied_key else KEY_PLACEHOLDER
             )
@@ -586,6 +670,7 @@ class AutotuneApp(tk.Tk):
         except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             self.video_title_var.set("Waiting for browser metadata...")
             self.key_var.set(KEY_PLACEHOLDER)
+            self.progress_var.set("Waiting for browser metadata...")
             self.status_var.set(f"Browser is open but metadata is not ready yet: {exc}")
             return
 
@@ -593,6 +678,7 @@ class AutotuneApp(tk.Tk):
             self.current_video_id = None
             self.video_title_var.set("No YouTube video")
             self.key_var.set(KEY_PLACEHOLDER)
+            self.progress_var.set("Idle")
             self.status_var.set("Chromium is open. Open a YouTube watch page to detect key.")
             return
 
@@ -603,10 +689,12 @@ class AutotuneApp(tk.Tk):
 
         self.current_video_id = current_video.video_id
         self.key_var.set(KEY_PLACEHOLDER)
+        self.progress_var.set("Checking cache...")
         cached = get_cached_key(current_video.video_id)
         if cached is not None:
             target_key = KeyState(cached.key_name, cached.scale_name)
             self.key_var.set(target_key.label)
+            self.progress_var.set("Loaded from video cache")
             self._apply_target_key_if_changed(
                 target_key=target_key,
                 source=f"cache for this video (confidence {cached.confidence:.2f})",
@@ -619,6 +707,7 @@ class AutotuneApp(tk.Tk):
         if signature_cache is not None:
             target_key = KeyState(signature_cache.key_name, signature_cache.scale_name)
             self.key_var.set(target_key.label)
+            self.progress_var.set("Loaded from song-level cache")
             self._apply_target_key_if_changed(
                 target_key=target_key,
                 source=f"song-level cache matched by title signature (confidence {signature_cache.confidence:.2f})",
@@ -643,32 +732,65 @@ class AutotuneApp(tk.Tk):
 
     def _detect_and_cache_video_key(self, video: VideoTab) -> None:
         audio_path: Path | None = None
+        detection_started_at = time.perf_counter()
+        self._start_progress(video.video_id, detection_started_at)
         try:
+            self._advance_progress(video.video_id, "metadata")
             self._set_status_async("Reading video metadata...")
             metadata = fetch_video_metadata(video.url)
+            metadata_finished_at = time.perf_counter()
+            self._mark_stage_complete(
+                video.video_id,
+                "metadata",
+                metadata_finished_at - detection_started_at,
+            )
             duration = metadata.get("duration")
             if duration is None:
                 self._set_status_async("This video has no duration metadata, so key detection was skipped.")
+                self._finish_progress(video.video_id, "Skipped: no duration metadata")
                 return
 
             if int(duration) > MAX_DURATION_SECONDS:
                 self._set_status_async(
                     f"Skipped detection because video length is {format_duration(duration)} and the limit is 10:00."
                 )
+                self._finish_progress(video.video_id, "Skipped: video exceeds 10:00 limit")
                 return
 
+            download_started_at = time.perf_counter()
+            self._advance_progress(video.video_id, "download")
             self._set_status_async(
                 f"Video length {format_duration(duration)}. Downloading audio for key detection..."
             )
             audio_path = download_audio_for_detection(video.url, video.video_id)
-            self._set_status_async("Audio downloaded. Detecting key...")
+            download_finished_at = time.perf_counter()
+            self._mark_stage_complete(
+                video.video_id,
+                "download",
+                download_finished_at - download_started_at,
+            )
+            self._advance_progress(video.video_id, "detect")
+            self._set_status_async(
+                f"Audio downloaded. Detecting key with {get_detection_backend_label()}..."
+            )
             key_name, scale_name, confidence = detect_key_from_audio(audio_path)
+            detect_finished_at = time.perf_counter()
+            self._mark_stage_complete(
+                video.video_id,
+                "detect",
+                detect_finished_at - download_finished_at,
+            )
+            total_seconds = detect_finished_at - detection_started_at
             save_cached_key(
                 video_id=video.video_id,
                 title=video.title,
                 key_name=key_name,
                 scale_name=scale_name,
                 confidence=confidence,
+            )
+            self._finish_progress(
+                video.video_id,
+                f"Done in {format_elapsed(total_seconds)}",
             )
             self.after(
                 0,
@@ -680,6 +802,7 @@ class AutotuneApp(tk.Tk):
                 ),
             )
         except Exception as exc:  # noqa: BLE001
+            self._finish_progress(video.video_id, f"Failed: {exc}")
             self._set_status_async(f"Key detection failed: {exc}")
         finally:
             if audio_path is not None and audio_path.exists():
@@ -708,6 +831,74 @@ class AutotuneApp(tk.Tk):
 
     def _set_status_async(self, text: str) -> None:
         self.after(0, lambda: self.status_var.set(text))
+
+    def _start_progress(self, video_id: str, started_at: float) -> None:
+        with self.progress_lock:
+            self.progress_video_id = video_id
+            self.progress_started_at = started_at
+            self.progress_stage = "queued"
+            self.progress_stage_started_at = started_at
+            self.progress_metadata_seconds = None
+            self.progress_download_seconds = None
+            self.progress_detect_seconds = None
+
+    def _advance_progress(self, video_id: str, stage: str) -> None:
+        with self.progress_lock:
+            if self.progress_video_id != video_id:
+                return
+            self.progress_stage = stage
+            self.progress_stage_started_at = time.perf_counter()
+
+    def _mark_stage_complete(self, video_id: str, stage: str, elapsed_seconds: float) -> None:
+        with self.progress_lock:
+            if self.progress_video_id != video_id:
+                return
+            if stage == "metadata":
+                self.progress_metadata_seconds = elapsed_seconds
+            elif stage == "download":
+                self.progress_download_seconds = elapsed_seconds
+            elif stage == "detect":
+                self.progress_detect_seconds = elapsed_seconds
+
+    def _finish_progress(self, video_id: str, final_state: str) -> None:
+        with self.progress_lock:
+            if self.progress_video_id != video_id:
+                return
+            self.progress_stage = final_state
+            self.progress_stage_started_at = None
+
+    def _refresh_progress_display(self) -> None:
+        with self.progress_lock:
+            stage = self.progress_stage
+            started_at = self.progress_started_at
+            stage_started_at = self.progress_stage_started_at
+            metadata_seconds = self.progress_metadata_seconds
+            download_seconds = self.progress_download_seconds
+            detect_seconds = self.progress_detect_seconds
+
+        if started_at is None:
+            return
+
+        total_elapsed = time.perf_counter() - started_at
+        parts = [
+            f"Stage: {stage}",
+            f"metadata {format_elapsed(metadata_seconds)}",
+            f"download {format_elapsed(download_seconds)}",
+            f"detect {format_elapsed(detect_seconds)}",
+        ]
+        if stage_started_at is not None and stage in {"queued", "metadata", "download", "detect"}:
+            parts.append(f"current {format_elapsed(time.perf_counter() - stage_started_at)}")
+            parts.append(f"total {format_elapsed(total_elapsed)}")
+        elif (
+            metadata_seconds is not None
+            and download_seconds is not None
+            and detect_seconds is not None
+        ):
+            parts.append(
+                f"total {format_elapsed(metadata_seconds + download_seconds + detect_seconds)}"
+            )
+
+        self.progress_var.set(" | ".join(parts))
 
     def _apply_target_key_if_changed(self, target_key: KeyState, source: str) -> None:
         if self.current_applied_key == target_key:

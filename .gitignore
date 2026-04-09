@@ -1,0 +1,10 @@
+/.wsl-venv/
+/__pycache__/
+*.pyc
+
+/data/key_cache.db
+/runtime/
+
+/vendor/chrome-win/
+
+/tools/
